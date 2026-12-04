@@ -1,50 +1,62 @@
+// backend/routes/adminUsers.js
 const express = require('express');
 const router = express.Router();
-const pool = require('../db'); 
+const pool = require('../db');
 
-// 1. GET ALL USERS (Paginated & Searched)
+// 1. GET ALL USERS (Paginated & Searched - Single Query)
 router.get('/all', async (req, res) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 20;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
-    const search = req.query.search || '';
+    const search = (req.query.search || '').trim();
 
-    // Base query components
     let baseQuery = 'FROM users WHERE role != $1 AND is_deleted = FALSE';
-    let params = ['admin'];
+    const params = ['admin'];
     let paramIndex = 2;
 
-    // Add search filter if provided
     if (search) {
-      // ILIKE is case-insensitive in PostgreSQL
       baseQuery += ` AND (full_name ILIKE $${paramIndex} OR phone_number ILIKE $${paramIndex})`;
-      params.push(`%${search}%`); // The % wildcard allows partial matching
+      params.push(`%${search}%`);
       paramIndex++;
     }
 
-    // 1. Count total users matching the query (for pagination math)
-    const countResult = await pool.query(`SELECT COUNT(*) ${baseQuery}`, params);
-    const totalItems = parseInt(countResult.rows[0].count);
-    const totalPages = Math.ceil(totalItems / limit);
+    const dataQuery = `
+      SELECT 
+        id, 
+        full_name, 
+        phone_number, 
+        wallet_balance, 
+        role,
+        COUNT(*) OVER() AS total_count
+      ${baseQuery}
+      ORDER BY id DESC
+      LIMIT $${paramIndex} OFFSET $${paramIndex + 1}
+    `;
 
-    // 2. Fetch the actual paginated data
-    const dataQuery = `SELECT id, full_name, phone_number, wallet_balance, role ${baseQuery} ORDER BY id DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`;
-    const dataParams = [...params, limit, offset];
-    
-    const result = await pool.query(dataQuery, dataParams);
+    const result = await pool.query(dataQuery, [...params, limit, offset]);
 
-    // Send back both the users and the pagination info
+    let totalItems = 0;
+    if (result.rows.length > 0) {
+      totalItems = parseInt(result.rows[0].total_count, 10);
+    } else if (page > 1) {
+      const countRes = await pool.query(`SELECT COUNT(*) ${baseQuery}`, params);
+      totalItems = parseInt(countRes.rows[0].count, 10);
+    }
+
+    const totalPages = Math.max(1, Math.ceil(totalItems / limit));
+    const users = result.rows.map(({ total_count, ...user }) => user);
+
     res.json({
-      users: result.rows,
+      users,
       pagination: {
         currentPage: page,
-        totalPages: totalPages,
-        totalItems: totalItems
-      }
+        totalPages,
+        totalItems,
+      },
     });
   } catch (error) {
-    console.error("Fetch Users Error:", error);
+    console.error('Fetch Users Error:', error);
     res.status(500).json({ error: 'Internal Server Error' });
   }
 });
@@ -53,9 +65,8 @@ router.get('/all', async (req, res) => {
 router.get('/:id/passbook', async (req, res) => {
   const { id } = req.params;
   try {
-    // Fetches the latest 50 transactions for the user
     const result = await pool.query(
-      "SELECT id, type, amount, created_at FROM transactions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50",
+      'SELECT id, type, amount, created_at FROM transactions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50',
       [id]
     );
     res.json(result.rows);
@@ -65,61 +76,72 @@ router.get('/:id/passbook', async (req, res) => {
   }
 });
 
-// 3. ADD OR DEDUCT FUNDS (With Strict Ledger Math)
+// 3. ADD OR DEDUCT FUNDS (Crash-safe Transaction)
 router.patch('/update-funds', async (req, res) => {
   const { user_id, amount, action } = req.body;
+  const numericAmount = Number(amount);
 
-  if (!user_id || !amount || isNaN(amount) || amount <= 0) {
+  if (!user_id || !Number.isFinite(numericAmount) || numericAmount <= 0) {
     return res.status(400).json({ error: 'Valid amount is required' });
   }
 
-  const client = await pool.connect();
+  let client;
 
   try {
-    await client.query('BEGIN'); 
+    client = await pool.connect();
+    await client.query('BEGIN');
 
     let userQuery = '';
     let transactionType = '';
-    
+
     if (action === 'add') {
-      userQuery = 'UPDATE users SET wallet_balance = wallet_balance + $1 WHERE id = $2 RETURNING wallet_balance';
+      userQuery =
+        'UPDATE users SET wallet_balance = wallet_balance + $1 WHERE id = $2 RETURNING wallet_balance';
       transactionType = 'ADMIN_CREDIT';
     } else if (action === 'deduct') {
-      // CRITICAL FIX: The AND wallet_balance >= $1 ensures it completely fails if they don't have enough
-      userQuery = 'UPDATE users SET wallet_balance = wallet_balance - $1 WHERE id = $2 AND wallet_balance >= $1 RETURNING wallet_balance';
-      transactionType = 'ADMIN_DEBIT'; 
+      userQuery =
+        'UPDATE users SET wallet_balance = wallet_balance - $1 WHERE id = $2 AND wallet_balance >= $1 RETURNING wallet_balance';
+      transactionType = 'ADMIN_DEBIT';
     } else {
-      throw new Error('Invalid action.');
+      const err = new Error('Invalid action.');
+      err.isClientError = true;
+      throw err;
     }
 
-    const result = await client.query(userQuery, [amount, user_id]);
-    
-    // Check if the query failed to update any rows
+    const result = await client.query(userQuery, [numericAmount, user_id]);
+
     if (result.rowCount === 0) {
-      if (action === 'deduct') {
-         throw new Error('Insufficient balance to deduct that amount.');
-      }
-      throw new Error('User not found.');
+      const err = new Error(
+        action === 'deduct'
+          ? 'Insufficient balance to deduct that amount.'
+          : 'User not found.'
+      );
+      err.isClientError = true;
+      throw err;
     }
 
-    // Write to the Ledger only if the balance update succeeded
     await client.query(
-      "INSERT INTO transactions (user_id, type, amount) VALUES ($1, $2, $3)",
-      [user_id, transactionType, amount]
+      'INSERT INTO transactions (user_id, type, amount) VALUES ($1, $2, $3)',
+      [user_id, transactionType, numericAmount]
     );
 
-    await client.query('COMMIT'); 
+    await client.query('COMMIT');
 
-    res.json({ 
-      message: `Successfully ${action === 'add' ? 'added' : 'deducted'} ${amount} points.`,
-      new_balance: result.rows[0].wallet_balance
+    res.json({
+      message: `Successfully ${action === 'add' ? 'added' : 'deducted'} ${numericAmount} points.`,
+      new_balance: result.rows[0].wallet_balance,
     });
-
   } catch (error) {
-    await client.query('ROLLBACK'); 
-    res.status(400).json({ error: error.message || 'Transaction failed' });
+    if (client) {
+      await client.query('ROLLBACK').catch(() => {});
+    }
+    console.error('Update funds error:', error);
+    const status = error.isClientError ? 400 : 500;
+    res.status(status).json({
+      error: error.isClientError ? error.message : 'Transaction failed. Please try again.',
+    });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 

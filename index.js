@@ -16,6 +16,15 @@ app.use(express.json());
 // app.use('/uploads', express.static('uploads'));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 
+// Disable Express ETag and client caching for live API data
+app.set("etag", false);
+app.use("/api", (req, res, next) => {
+  res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.set("Pragma", "no-cache");
+  res.set("Expires", "0");
+  next();
+});
+
 // Routes
 app.use('/api/auth', authRoutes);
 app.use('/api/bids', bidRoutes);

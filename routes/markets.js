@@ -27,10 +27,10 @@ router.get('/', async (req, res) => {
       FROM markets m
       LEFT JOIN results r_open ON r_open.market_id = m.id 
         AND UPPER(r_open.session) = 'OPEN' 
-        AND DATE(r_open.declared_at AT TIME ZONE 'Asia/Kolkata') = CURRENT_DATE
+        AND DATE(r_open.declared_at AT TIME ZONE 'Asia/Kolkata') = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
       LEFT JOIN results r_close ON r_close.market_id = m.id 
         AND UPPER(r_close.session) = 'CLOSE' 
-        AND DATE(r_close.declared_at AT TIME ZONE 'Asia/Kolkata') = CURRENT_DATE
+        AND DATE(r_close.declared_at AT TIME ZONE 'Asia/Kolkata') = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
       WHERE (m.is_deleted = false OR m.is_deleted IS NULL)
         AND m.is_active = true
       ORDER BY m.id ASC;

@@ -319,7 +319,7 @@ router.get("/dashboard-stats", async (req, res) => {
             COALESCE(SUM(amount), 0) as today_bids_amount,
             COALESCE(SUM(CASE WHEN status = 'WIN' THEN amount * 9 ELSE 0 END), 0) as today_wins_amount
         FROM bids 
-        WHERE DATE(placed_at AT TIME ZONE 'Asia/Kolkata') = CURRENT_DATE
+        WHERE DATE(placed_at AT TIME ZONE 'Asia/Kolkata') = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
     `);
     const { today_bids_count, today_bids_amount, today_wins_amount } =
       todayStatsQuery.rows[0];
@@ -391,7 +391,7 @@ router.post("/markets/declare-result", auth, async (req, res) => {
       SELECT id FROM results 
       WHERE market_id = $1 
         AND session = $2 
-        AND DATE(declared_at AT TIME ZONE 'Asia/Kolkata') = CURRENT_DATE
+        AND DATE(declared_at AT TIME ZONE 'Asia/Kolkata') = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
     `,
       [market_id, session],
     );
@@ -668,7 +668,7 @@ router.get("/markets/:id/liability", async (req, res) => {
       WHERE market_id = $1 
         AND UPPER(session) = UPPER($2) 
         AND status = 'PENDING'
-        AND DATE(placed_at AT TIME ZONE 'Asia/Kolkata') = CURRENT_DATE
+        AND DATE(placed_at AT TIME ZONE 'Asia/Kolkata') = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
     `,
       [marketId, session],
     );
